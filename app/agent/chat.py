@@ -245,7 +245,17 @@ def build_agent_graph(
             state["messages"], home_context, chat_model=router_model
         )
         _route_observation(intent, state["home_id"])
-        updates: dict = {"intent": intent}
+        # 主图 checkpointer 保留完整会话状态。上一轮的结构化结果如果不
+        # 显式清空，本轮 diagnose / chat 仍会读到旧 inspect_result，
+        # SSE 就会把旧巡检卡片冒充本轮回复（trace 显示 diagnose 但
+        # 前端展示巡检报告的实锤场景）。
+        updates: dict = {
+            "intent": intent,
+            "answer": "",
+            "risk_level": "",
+            "final_diagnosis": None,
+            "inspect_result": None,
+        }
         if intent == "inspect":
             # 话术细分（第 9 步口径）：日报请求升格为 daily_report 模式，
             # 巡检子图才会把待确认操作与提醒拼进报告（确定性关键词，零 LLM）。
@@ -254,6 +264,8 @@ def build_agent_graph(
                 extract_text_content(human_message.content) if human_message else ""
             )
             updates["report_type"] = report_type
+        else:
+            updates["report_type"] = ""
         return updates
 
     @observe(name="agent-route")

@@ -126,6 +126,7 @@ def _run_graph(
     router_intent: str,
     chat_responses=None,
     inspect_graph=None,
+    thread_id: str | None = None,
 ):
     """用独立引擎运行主图；结束后同循环销毁，避免连接池跨事件循环复用。"""
     engine = create_async_engine(get_settings().database_url)
@@ -145,7 +146,11 @@ def _run_graph(
             try:
                 return await graph.ainvoke(
                     {"messages": [HumanMessage(content=text)], "home_id": home_id},
-                    config={"configurable": {"thread_id": f"test-{uuid.uuid4()}"}},
+                    config={
+                        "configurable": {
+                            "thread_id": thread_id or f"test-{uuid.uuid4()}"
+                        }
+                    },
                 )
             finally:
                 await engine.dispose()
@@ -268,6 +273,39 @@ def test_inspect_intent_routes_into_inspection_subgraph(client, home_id):
     assert "检查了 1 台设备" in result["answer"]
     assert result["inspect_result"]["report_id"] > 0
     assert result["inspect_result"]["total_devices"] == 1
+
+
+def test_new_turn_clears_previous_inspect_result(client, home_id):
+    """同线程先巡检后直答：旧 inspect_result 不能被 SSE 当作本轮结果。"""
+    client.post(
+        f"/homes/{home_id}/devices",
+        json={"name": "客厅灯", "device_type": "light"},
+    ).json()["id"]
+    recent = datetime.now(UTC).isoformat()
+
+    async def fetcher(device: dict) -> dict:
+        return {"online": True, "last_seen_at": recent, "device_id": device["id"]}
+
+    thread_id = f"stale-{uuid.uuid4().hex[:8]}"
+    inspect_result = _run_graph(
+        home_id,
+        "帮我看看家里设备都正常吗",
+        router_intent="inspect",
+        inspect_graph=build_inspect_graph(status_fetcher=fetcher),
+        thread_id=thread_id,
+    )["inspect_result"]
+    assert inspect_result is not None
+
+    result = _run_graph(
+        home_id,
+        "把灯打开",
+        router_intent="control",
+        thread_id=thread_id,
+    )
+
+    assert result["intent"] == "control"
+    assert "后续版本上线" in result["answer"]
+    assert result["inspect_result"] is None
 
 
 def _stub_home_context() -> SimpleNamespace:
