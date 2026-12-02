@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+import jieba
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -85,6 +86,25 @@ def _contains(value: str) -> str:
     return f"%{value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')}%"
 
 
+def _keyword_tsquery_text(query: str) -> str:
+    """查询侧用 jieba 分词，对齐文档侧 search_text 的预分词词表。
+
+    Postgres ``simple`` 解析器不切中文；不分词时整段中文会成为单个
+    token，与文档侧 jieba 词表永远对不上。token 之间用 websearch OR
+    连接，保证部分命中即可召回，相关性排序交给 ``ts_rank``。
+    """
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in jieba.lcut_for_search(query, HMM=True):
+        for token in re.findall(r"\w+", raw):
+            dedupe_key = token.lower()
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            terms.append(token)
+    return " OR ".join(terms) if terms else query
+
+
 async def _structured_recall(
     session_factory: async_sessionmaker[AsyncSession],
     query: str,
@@ -159,7 +179,7 @@ async def _keyword_recall(
     limit: int,
 ) -> list[ScoredHit]:
     """使用全文检索，型号 / 错误码 / 动作词再通过 ILIKE 兜底。"""
-    ts_query = func.websearch_to_tsquery("simple", query)
+    ts_query = func.websearch_to_tsquery("simple", _keyword_tsquery_text(query))
     async with session_factory() as session:
         result = await session.execute(
             select(KnowledgeChunk, KnowledgeSource)

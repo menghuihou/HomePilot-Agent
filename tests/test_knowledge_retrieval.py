@@ -292,3 +292,19 @@ def test_dense_failure_degrades_to_keyword_and_returns_result(db_ready):
     assert "service unavailable" in stats.fallback_reasons["dense_unavailable"]
     assert stats.keyword_hits > 0
     assert stats.structured_hits >= 0
+
+
+def test_chinese_query_keyword_recall_hits_after_jieba_alignment(db_ready):
+    """中文查询经查询侧 jieba 分词后应能命中文档侧预分词词表。"""
+
+    async def operation(session_maker):
+        return await search_fault_knowledge_detail(
+            "客厅空调不制冷了",
+            "ac",
+            session_factory=session_maker,
+        )
+
+    result, stats = _run_database_search(operation)
+
+    assert stats.keyword_hits > 0
+    assert all(hit.citation.device_type == "ac" for hit in result.hits)
