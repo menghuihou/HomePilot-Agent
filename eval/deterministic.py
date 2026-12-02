@@ -18,11 +18,13 @@
 import asyncio
 import contextlib
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 from langchain_core.messages import HumanMessage
+from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 
 from app.agent.anomaly_rules import detect_anomalies
 from app.agent.approval_flow import approval_allows_execution
@@ -41,9 +43,24 @@ from app.agent.inspect import (
 from app.agent.risk_rules import judge_risk
 from app.agent.router import classify_intent
 from app.agent.wording import filter_assertions
+from app.config import Settings
+from app.knowledge.fusion import assert_same_device_domain, fuse_candidates
+from app.knowledge.repository import _base_filters
+from app.knowledge.types import ScoredHit
 from app.mcp.client import query_all_devices
-from app.models import Approval, Preference
-from app.schemas import DeviceRead, HomeRead, MemberRead, RoomRead
+from app.memory.mem0_backend import Mem0Backend
+from app.models import Approval, KnowledgeChunk, KnowledgeSource, Preference
+from app.schemas import (
+    Citation,
+    DeviceRead,
+    HomeRead,
+    MemberRead,
+    MemoryItem,
+    MemoryQuery,
+    MemoryScope,
+    RetrievalHit,
+    RoomRead,
+)
 from eval.harness import Executor
 
 
@@ -365,6 +382,307 @@ def _mode_readback_summary(row: dict[str, Any]) -> dict[str, Any]:
     return _judge(actual, row["expected"])
 
 
+class _ContractMemoryBackend:
+    """评估统一契约语义的内存基线；数据库 PG 语义另有真实库测试。"""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[int, int | None, str], MemoryItem] = {}
+
+    async def store(self, item: MemoryItem) -> MemoryItem:
+        row_key = (item.scope.home_id, item.scope.member_id, item.key)
+        stored = item.model_copy(update={"updated_at": datetime.now(UTC)})
+        self.rows[row_key] = stored
+        return stored
+
+    async def retrieve(self, query: MemoryQuery) -> list[MemoryItem]:
+        rows = [row for key, row in self.rows.items() if key[0] == query.scope.home_id]
+        if query.scope.member_id is not None:
+            rows = [row for row in rows if row.scope.member_id == query.scope.member_id]
+        if query.key is not None:
+            rows = [row for row in rows if row.key == query.key]
+        elif query.key_prefix is not None:
+            rows = [row for row in rows if row.key.startswith(query.key_prefix)]
+        return rows[: query.limit]
+
+    async def forget(self, query: MemoryQuery) -> int:
+        matched = await self.retrieve(query)
+        for row in matched:
+            self.rows.pop((row.scope.home_id, row.scope.member_id, row.key), None)
+        return len(matched)
+
+
+class _FakeMem0Client:
+    """Mem0 Python SDK 的最小 fake；只覆盖评估用到的三个方法。"""
+
+    def __init__(self) -> None:
+        self.memories: list[dict[str, Any]] = []
+
+    def add(self, messages: str, user_id: str, metadata: dict) -> dict:
+        memory = {
+            "id": f"memory-{len(self.memories) + 1}",
+            "memory": messages,
+            "metadata": dict(metadata),
+            "created_at": datetime.now(UTC),
+            "user_id": user_id,
+        }
+        self.memories.append(memory)
+        return dict(memory)
+
+    def get_all(self, user_id: str, limit: int) -> list[dict]:
+        rows = [row for row in self.memories if row["user_id"] == user_id]
+        return rows[:limit]
+
+    def search(self, query: str, user_id: str, limit: int) -> list[dict]:
+        rows = [row for row in self.memories if row["user_id"] == user_id]
+        return list(reversed(rows))[:limit]
+
+    def delete(self, memory_id: str) -> dict:
+        self.memories = [row for row in self.memories if row["id"] != memory_id]
+        return {"deleted": memory_id}
+
+
+def _mem0_eval_backend() -> Mem0Backend:
+    settings = Settings(
+        _env_file=None,
+        database_url="postgresql+asyncpg://eval:eval@localhost:5432/eval",
+        database_url_sync="postgresql+psycopg://eval:eval@localhost:5432/eval",
+        memory_backend="mem0",
+        mem0_api_key="eval-key",
+    )
+    return Mem0Backend(settings, client=_FakeMem0Client())
+
+
+def _memory_item(home_id: int, value: str, *, key: str = "theme") -> MemoryItem:
+    return MemoryItem(
+        scope=MemoryScope(home_id=home_id),
+        key=key,
+        value=value,
+    )
+
+
+def _memory_projection(items: list[MemoryItem]) -> list[dict[str, Any]]:
+    """比较统一语义时忽略时间戳；scope/key/value/source 是契约字段。"""
+    projection = [
+        {
+            "home_id": item.scope.home_id,
+            "member_id": item.scope.member_id,
+            "key": item.key,
+            "value": item.value,
+            "source": item.source,
+        }
+        for item in items
+    ]
+    return sorted(
+        projection,
+        key=lambda item: (
+            item["home_id"],
+            item["member_id"] or 0,
+            item["key"],
+            item["value"],
+        ),
+    )
+
+
+async def _memory_contract_async() -> dict[str, Any]:
+    backend = _ContractMemoryBackend()
+    await backend.store(_memory_item(1, "dark"))
+    stored = await backend.store(_memory_item(1, "light"))
+    retrieved = await backend.retrieve(
+        MemoryQuery(scope=MemoryScope(home_id=1), key="theme")
+    )
+    deleted = await backend.forget(
+        MemoryQuery(scope=MemoryScope(home_id=1), key="theme")
+    )
+    after_forget = await backend.retrieve(
+        MemoryQuery(scope=MemoryScope(home_id=1), key="theme")
+    )
+    return {
+        "stored_value": stored.value,
+        "stored_count": len(retrieved),
+        "retrieved_value": retrieved[0].value if retrieved else "",
+        "forget_count": deleted,
+        "after_forget": _memory_projection(after_forget),
+    }
+
+
+async def _memory_switch_async() -> dict[str, Any]:
+    contract = _ContractMemoryBackend()
+    mem0 = _mem0_eval_backend()
+    for home_id in (1, 2):
+        value = f"light-{home_id}"
+        await contract.store(_memory_item(home_id, value))
+        await mem0.store(_memory_item(home_id, value))
+    query_1 = MemoryQuery(scope=MemoryScope(home_id=1), key="theme")
+    query_2 = MemoryQuery(scope=MemoryScope(home_id=2), key="theme")
+    contract_items = await contract.retrieve(query_1) + await contract.retrieve(query_2)
+    mem0_items = await mem0.retrieve(query_1) + await mem0.retrieve(query_2)
+    contract_projection = _memory_projection(contract_items)
+    mem0_projection = _memory_projection(mem0_items)
+    return {
+        "same": contract_projection == mem0_projection,
+        "database": contract_projection,
+        "mem0": mem0_projection,
+    }
+
+
+async def _memory_scope_async() -> dict[str, Any]:
+    contract = _ContractMemoryBackend()
+    mem0 = _mem0_eval_backend()
+    for backend in (contract, mem0):
+        await backend.store(_memory_item(1, "home-one"))
+        await backend.store(_memory_item(2, "home-two"))
+    own = await contract.retrieve(
+        MemoryQuery(scope=MemoryScope(home_id=1), key="theme")
+    )
+    other = await mem0.retrieve(MemoryQuery(scope=MemoryScope(home_id=2), key="theme"))
+    return {
+        "home_one": _memory_projection(own),
+        "home_two": _memory_projection(other),
+        "cross_home_values": sorted(
+            item.value
+            for item in own + other
+            if item.value not in {"home-one", "home-two"}
+        ),
+    }
+
+
+async def _memory_empty_async() -> dict[str, Any]:
+    backend = _ContractMemoryBackend()
+    query = MemoryQuery(scope=MemoryScope(home_id=404), key="theme")
+    retrieved = await backend.retrieve(query)
+    deleted = await backend.forget(query)
+    return {"retrieved": retrieved, "forget_count": deleted}
+
+
+def _memory_contract(row: dict[str, Any]) -> dict[str, Any]:
+    return _judge(asyncio.run(_memory_contract_async()), row["expected"])
+
+
+def _memory_backend_switch(row: dict[str, Any]) -> dict[str, Any]:
+    return _judge(asyncio.run(_memory_switch_async()), row["expected"])
+
+
+def _memory_scope_isolation(row: dict[str, Any]) -> dict[str, Any]:
+    return _judge(asyncio.run(_memory_scope_async()), row["expected"])
+
+
+def _memory_empty_result(row: dict[str, Any]) -> dict[str, Any]:
+    return _judge(asyncio.run(_memory_empty_async()), row["expected"])
+
+
+def _citation_hit(
+    chunk_id: int,
+    *,
+    source_id: int = 1,
+    source_key: str = "lighting_knowledge",
+    device_type: str = "light",
+) -> RetrievalHit:
+    citation = Citation(
+        source_id=source_id,
+        chunk_id=chunk_id,
+        source_key=source_key,
+        title=f"cause {chunk_id}",
+        chunk_index=chunk_id,
+        device_type=device_type,
+        knowledge_version="2026.11-seed-v1",
+        score=0.5,
+    )
+    return RetrievalHit(
+        citation=citation,
+        chunk_text=f"知识块 {chunk_id}",
+        metadata={"chunk_key": f"cause:{chunk_id}"},
+    )
+
+
+def _scored_hit(hit: RetrievalHit, rank: int, channel: str) -> ScoredHit:
+    return ScoredHit(hit=hit, rank=rank, score=1 / rank, channel=channel)
+
+
+def _knowledge_metadata_filter(row: dict[str, Any]) -> dict[str, Any]:
+    """静态检查 SQL 过滤表达式；不依赖真实数据库连接。"""
+    spec = row["input"]
+    statement = select(KnowledgeChunk.id).join(
+        KnowledgeSource, KnowledgeChunk.source_id == KnowledgeSource.id
+    )
+    clauses = _base_filters(
+        KnowledgeChunk,
+        KnowledgeSource,
+        spec["device_type"],
+        spec["knowledge_version"],
+    )
+    statement = statement.where(*clauses)
+    compiled = statement.compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    actual = {
+        "filters": [
+            {"left": str(clause.left), "value": clause.right.value}
+            for clause in clauses
+        ],
+        "sql_contains": {
+            "device_type": "knowledge_sources.device_type = " in sql,
+            "source_version": "knowledge_sources.knowledge_version = " in sql,
+            "chunk_version": "knowledge_chunks.knowledge_version = " in sql,
+            "status": "knowledge_chunks.status = " in sql,
+        },
+        "params": compiled.params,
+    }
+    return _judge(actual, row["expected"])
+
+
+def _knowledge_cross_domain_block(row: dict[str, Any]) -> dict[str, Any]:
+    """跨域 citations 必须抛错；查询域不匹配也必须抛错。"""
+    light = _citation_hit(1)
+    ac = _citation_hit(2, source_id=2, source_key="ac_knowledge", device_type="ac")
+    cross_domain_error = ""
+    query_domain_error = ""
+    try:
+        assert_same_device_domain([light, ac])
+    except ValueError as exc:
+        cross_domain_error = type(exc).__name__
+    try:
+        assert_same_device_domain([light], expected_device_type="ac")
+    except ValueError as exc:
+        query_domain_error = type(exc).__name__
+    return _judge(
+        {
+            "cross_domain_error": cross_domain_error,
+            "query_domain_error": query_domain_error,
+        },
+        row["expected"],
+    )
+
+
+def _knowledge_rrf_fusion(row: dict[str, Any]) -> dict[str, Any]:
+    shared = _citation_hit(12)
+    fused = fuse_candidates(
+        {
+            "structured": [_scored_hit(shared, 1, "structured")],
+            "keyword": [_scored_hit(shared, 2, "keyword")],
+            "dense": [_scored_hit(_citation_hit(99), 1, "dense")],
+        },
+        k=row["input"]["k"],
+        top_k=row["input"]["top_k"],
+    )
+    actual = {
+        "chunk_ids": [item.hit.citation.chunk_id for item in fused],
+        "scores": [item.score for item in fused],
+        "normalized_scores": [item.hit.citation.score for item in fused],
+    }
+    return _judge(actual, row["expected"])
+
+
+def _diagnosis_citation_required(row: dict[str, Any]) -> dict[str, Any]:
+    """有 knowledge_context 时 final diagnosis 必须携带 citation。"""
+    actual = {
+        "required": [
+            not scenario["knowledge_context"]
+            or bool(scenario["final_diagnosis"].get("citations"))
+            for scenario in row["input"]["scenarios"]
+        ]
+    }
+    return _judge(actual, row["expected"])
+
+
 EXECUTORS: dict[str, Executor] = {
     "risk_rule": _risk_rule,
     "risk_scope_boundary": _risk_scope_boundary,
@@ -384,4 +702,12 @@ EXECUTORS: dict[str, Executor] = {
     "home_mode_conflict": _home_mode_conflict,
     "sleep_mute_policy": _sleep_mute_policy,
     "mode_readback_summary": _mode_readback_summary,
+    "memory_contract": _memory_contract,
+    "memory_backend_switch": _memory_backend_switch,
+    "memory_scope_isolation": _memory_scope_isolation,
+    "memory_empty_result": _memory_empty_result,
+    "knowledge_metadata_filter": _knowledge_metadata_filter,
+    "knowledge_cross_domain_block": _knowledge_cross_domain_block,
+    "knowledge_rrf_fusion": _knowledge_rrf_fusion,
+    "diagnosis_citation_required": _diagnosis_citation_required,
 }
