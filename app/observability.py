@@ -3,7 +3,8 @@
 统一使用一个 TracerProvider：
 - 资源服务名取 OTEL_SERVICE_NAME，Langfuse 中按此名称展示服务；
 - 导出器把 span 通过 OTLP HTTP 发送到 Langfuse 自托管实例；
-- FastAPIInstrumentor 产生带请求路径的服务端 span；
+- FastAPIInstrumentor 只为核心 Agent 接口生成服务端 span；CRUD、探活
+  和文档接口不追踪，所有 receive/send 子 span 一律关闭；
 - langgraph 节点内的 langfuse @observe 会脱离请求 OTel 上下文、生成
   独立根 trace（2026-11-19 实证）；需要在请求 trace 树内串联的节点
   级观测用 OTel span（见 home_mode_graph._traced）。
@@ -26,6 +27,25 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+# FastAPIInstrumentor 的 excluded_urls 是「逗号分隔的正则」。这里排除
+# 非 Agent 决策链路：前端 CRUD/探活请求量大、无 LLM 排查价值，且
+# GET/DELETE 通常没有 body，Langfuse input/output 必然为空。
+HTTP_SPAN_EXCLUDED_URLS = ",".join(
+    (
+        r"/health(?:\?.*)?$",
+        r"/homes(?:/.*)?(?:\?.*)?$",
+        r"/devices(?:/.*)?(?:\?.*)?$",
+        r"/llm/demo(?:\?.*)?$",
+        r"/docs(?:/.*)?(?:\?.*)?$",
+        r"/redoc(?:\?.*)?$",
+        r"/openapi\.json(?:\?.*)?$",
+    )
+)
+
+# send/receive 是 ASGI 生命周期子 span（如 GET /homes http send），
+# 不是真实业务接口；即便保留核心接口的 server span，也不需要它们。
+HTTP_SPAN_EXCLUDED_KINDS = ("receive", "send")
 
 
 def observation_value(obj: Any) -> Any:
@@ -84,5 +104,10 @@ def setup_observability(app: FastAPI) -> Langfuse | None:
 
     trace.set_tracer_provider(provider)
 
-    FastAPIInstrumentor.instrument_app(app, tracer_provider=provider)
+    FastAPIInstrumentor.instrument_app(
+        app,
+        tracer_provider=provider,
+        excluded_urls=HTTP_SPAN_EXCLUDED_URLS,
+        exclude_spans=list(HTTP_SPAN_EXCLUDED_KINDS),
+    )
     return langfuse

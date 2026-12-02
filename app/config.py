@@ -40,9 +40,10 @@ class Settings(BaseSettings):
     mem0_api_key: SecretStr = SecretStr("")
     graph_memory_endpoint: str = ""
     # 第 7 周故障知识 RAG 配置；embedding 关闭时仍可建 chunk 与 keyword 索引。
+    # None 表示按 BASE_URL 自动判定：配置了嵌入服务即启用，无需每次显式传 true。
     knowledge_version: str = "2026.11-seed-v1"
     knowledge_top_k: int = Field(default=4, ge=1, le=20)
-    embedding_enabled: bool = False
+    embedding_enabled: bool | None = None
     embedding_base_url: str = ""
     embedding_api_key: SecretStr = SecretStr("")
     embedding_model: str = "Qwen3-Embedding-0.6B"
@@ -63,6 +64,8 @@ class Settings(BaseSettings):
             raise ValueError("MEMORY_BACKEND=graph 时必须配置 GRAPH_MEMORY_ENDPOINT")
         if self.memory_backend == "mem0" and not self.mem0_api_key.get_secret_value():
             raise ValueError("MEMORY_BACKEND=mem0 时必须配置 MEM0_API_KEY")
+        if self.embedding_enabled is None:
+            self.embedding_enabled = bool(self.embedding_base_url)
         if self.embedding_enabled:
             missing = [
                 name
