@@ -289,5 +289,6 @@ def test_dense_failure_degrades_to_keyword_and_returns_result(db_ready):
     assert result.hits
     assert stats.dense_hits == 0
     assert "dense_unavailable" in stats.fallbacks
+    assert "service unavailable" in stats.fallback_reasons["dense_unavailable"]
     assert stats.keyword_hits > 0
     assert stats.structured_hits >= 0

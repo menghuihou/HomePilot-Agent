@@ -48,6 +48,7 @@ from app.database import session_factory
 from app.knowledge.embedding import OpenAIEmbeddingBackend
 from app.knowledge.repository import (
     KnowledgeRetrievalStats,
+    format_fallback_reason,
     search_fault_knowledge_detail,
 )
 from app.llm_client import build_chat_model, default_model_name
@@ -493,7 +494,11 @@ async def _retrieve_knowledge_context(
     except Exception as exc:
         logger.warning("诊断知识检索失败，citations 保持为空", exc_info=exc)
         stats = KnowledgeRetrievalStats(
-            query=query, fallbacks=["knowledge_unavailable"]
+            query=query,
+            fallbacks=["knowledge_unavailable"],
+            fallback_reasons={
+                "knowledge_unavailable": format_fallback_reason(exc),
+            },
         )
         result = None
 
@@ -516,6 +521,7 @@ async def _retrieve_knowledge_context(
         "dense_hits": stats.dense_hits,
         "final_hits": len(citations),
         "rag_fallback": fallbacks,
+        "rag_fallback_reason": dict(stats.fallback_reasons),
     }
     get_client().update_current_span(
         metadata=observation,

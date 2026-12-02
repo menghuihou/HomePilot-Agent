@@ -18,6 +18,13 @@ from app.schemas import Citation, RetrievalHit, RetrievalResult
 
 logger = logging.getLogger(__name__)
 RECALL_LIMIT = 30
+FALLBACK_REASON_MAX_LENGTH = 200
+
+
+def format_fallback_reason(exc: Exception) -> str:
+    """生成降级原因；截断避免把长错误正文写进 Langfuse span。"""
+    reason = f"{type(exc).__name__}: {exc}"
+    return reason[:FALLBACK_REASON_MAX_LENGTH]
 
 
 @dataclass(slots=True)
@@ -30,6 +37,8 @@ class KnowledgeRetrievalStats:
     dense_hits: int = 0
     final_hits: int = 0
     fallbacks: list[str] = field(default_factory=list)
+    # 降级标签 -> 失败原因（异常类型 + 摘要）；仅通道异常时填写。
+    fallback_reasons: dict[str, str] = field(default_factory=dict)
 
 
 def _hit(
@@ -268,6 +277,7 @@ async def search_fault_knowledge_detail(
         stats.structured_hits = len(structured)
     except Exception as exc:
         stats.fallbacks.append("structured_unavailable")
+        stats.fallback_reasons["structured_unavailable"] = format_fallback_reason(exc)
         logger.warning("structured knowledge retrieval failed", exc_info=exc)
 
     try:
@@ -282,6 +292,7 @@ async def search_fault_knowledge_detail(
         stats.keyword_hits = len(keyword)
     except Exception as exc:
         stats.fallbacks.append("keyword_unavailable")
+        stats.fallback_reasons["keyword_unavailable"] = format_fallback_reason(exc)
         logger.warning("keyword knowledge retrieval failed", exc_info=exc)
 
     if embedding_backend is None:
@@ -300,6 +311,7 @@ async def search_fault_knowledge_detail(
             stats.dense_hits = len(dense)
         except Exception as exc:
             stats.fallbacks.append("dense_unavailable")
+            stats.fallback_reasons["dense_unavailable"] = format_fallback_reason(exc)
             logger.warning("dense knowledge retrieval failed", exc_info=exc)
 
     fused = fuse_candidates(channels, top_k=top_k)
